@@ -1,0 +1,45 @@
+#!/bin/bash
+# The whole "desktop": an X server with one full-screen browser showing Akari.
+# Started by startx from the akari user's login on tty1.
+log=$HOME/.local/share/akari-session.log
+mkdir -p "$(dirname "$log")"
+exec >> "$log" 2>&1
+echo "=== session start $(date)"
+
+# fcitx5 talks to Firefox over the session bus
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    exec dbus-run-session -- "$0" "$@"
+fi
+
+export LANG=ja_JP.UTF-8
+export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx SDL_IM_MODULE=fcitx
+export MOZ_ENABLE_WAYLAND=0
+export MOZ_WEBRENDER=1
+
+# akari-core (a system service running as this same user) saves pictures of the screen
+xhost +SI:localuser:akari > /dev/null
+xset s off s noblank -dpms
+setxkbmap -model jp106 -layout jp
+xsetroot -solid '#0a0f1e' 2>/dev/null
+xrandr --query | head -5
+
+openbox --config-file /home/akari/.config/openbox/rc.xml &
+fcitx5 -d --replace
+
+# wait for akari-core (it starts in parallel)
+for _ in $(seq 1 240); do
+    curl -fs -o /dev/null http://127.0.0.1:7860/api/status && break
+    sleep 0.5
+done
+
+profile=$HOME/.akari-firefox
+mkdir -p "$profile"
+cp -f /usr/lib/akari/firefox-user.js "$profile/user.js"
+rm -f "$profile/sessionstore.jsonlz4" "$profile/lock" "$profile/.parentlock"
+
+while true; do
+    firefox --kiosk --no-remote --profile "$profile" "http://127.0.0.1:7860/"
+    echo "firefox exited ($?) $(date); restarting"
+    rm -f "$profile/lock" "$profile/.parentlock"
+    sleep 1
+done

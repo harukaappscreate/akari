@@ -1,0 +1,10 @@
+[Unit]
+Description=Copy Akari logs to the USB every minute
+
+[Timer]
+OnBootSec=40s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

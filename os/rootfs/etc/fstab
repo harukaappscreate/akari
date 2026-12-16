@@ -1,0 +1,3 @@
+# Akari USB stick. /data (exFAT) is mounted by akari-data.service.
+LABEL=AKARI-ROOT  /          ext4  defaults,noatime,commit=60,errors=remount-ro  0 1
+LABEL=AKARI-EFI   /boot/efi  vfat  umask=0077,nofail,x-systemd.device-timeout=5s  0 2

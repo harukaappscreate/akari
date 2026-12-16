@@ -1,0 +1,19 @@
+[Unit]
+Description=Akari core (AI, tools and the API behind the 3D desktop)
+After=akari-data.service network.target
+Requires=akari-data.service
+
+[Service]
+Type=simple
+User=akari
+Group=akari
+SupplementaryGroups=video render
+ExecStart=/usr/lib/akari/akari-core-run
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=2
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

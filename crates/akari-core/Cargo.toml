@@ -1,0 +1,31 @@
+[package]
+name = "akari-core"
+description = "Akari system service: HTTP/WebSocket API for the 3D desktop, model manager, turns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "akari-core"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+futures-util.workspace = true
+tower = "0.5"
+akari-native.workspace = true
+akari-store.workspace = true
+akari-system.workspace = true
+akari-models.workspace = true
+akari-tools.workspace = true
+akari-agent.workspace = true

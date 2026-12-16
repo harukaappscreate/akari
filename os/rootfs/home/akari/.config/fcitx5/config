@@ -1,0 +1,10 @@
+[Hotkey]
+EnumerateWithTriggerKeys=True
+
+[Hotkey/TriggerKeys]
+0=Zenkaku_Hankaku
+1=Control+space
+
+[Behavior]
+ShareInputState=All
+ShowInputMethodInformation=False

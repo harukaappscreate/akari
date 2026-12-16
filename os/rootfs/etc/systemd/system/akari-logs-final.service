@@ -1,0 +1,14 @@
+[Unit]
+Description=Copy Akari logs to the USB once more when shutting down
+After=akari-data.service
+Requires=akari-data.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/lib/akari/akari-logs
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

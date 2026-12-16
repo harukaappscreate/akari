@@ -1,0 +1,21 @@
+#!/bin/bash
+# Power actions for the Akari screen (allowed through sudo; see /etc/sudoers.d/akari).
+# On reboot, ask the firmware to start this USB stick once more (UEFI BootNext),
+# so the PC comes back to Akari instead of Windows without pressing F11 again.
+set -u
+case "${1:-}" in
+    reboot)
+        if command -v efibootmgr > /dev/null && [ -d /sys/firmware/efi ]; then
+            cur=$(efibootmgr 2>/dev/null | awk '/^BootCurrent:/ {print $2}')
+            [ -n "$cur" ] && efibootmgr -q -n "$cur" 2>/dev/null || true
+        fi
+        exec systemctl reboot
+        ;;
+    poweroff)
+        exec systemctl poweroff
+        ;;
+    *)
+        echo "usage: akari-power reboot|poweroff" >&2
+        exit 2
+        ;;
+esac

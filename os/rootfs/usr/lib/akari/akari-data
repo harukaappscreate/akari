@@ -1,0 +1,105 @@
+#!/bin/bash
+# Prepares and mounts the data partition (exFAT, label AKARI-DATA) at /data.
+#
+# The USB image only contains the boot (EFI) and system partitions. On first boot
+# the rest of the stick becomes the data partition, so models, files, chats and logs
+# can also be opened from a Mac or Windows.
+#
+# Safety: only the disk that holds Akari's own root filesystem is ever touched.
+set -u
+. /usr/lib/akari/status.sh
+
+LABEL=AKARI-DATA
+MNT=/data
+UID_AKARI=1000
+
+log() { echo "akari-data: $*"; }
+
+mount_data() {
+    local dev=$1
+    mkdir -p "$MNT"
+    if mountpoint -q "$MNT"; then return 0; fi
+    mount -t exfat -o "uid=$UID_AKARI,gid=$UID_AKARI,fmask=0022,dmask=0022,noatime" "$dev" "$MNT"
+}
+
+status_init
+
+existing=$(blkid -L "$LABEL" 2>/dev/null || true)
+if [ -n "$existing" ]; then
+    if mount_data "$existing"; then
+        status_set data ok
+        log "mounted $existing"
+        exit 0
+    fi
+    # try a repair once (e.g. after the stick was pulled out without shutting down)
+    fsck.exfat -y "$existing" || true
+    if mount_data "$existing"; then
+        status_set data ok
+        exit 0
+    fi
+    status_set data failed message "データ領域を開けませんでした"
+    exit 1
+fi
+
+root_part=$(findmnt -no SOURCE /)
+disk_name=$(lsblk -no PKNAME "$root_part" 2>/dev/null | head -1)
+if [ -z "$disk_name" ]; then
+    log "cannot find the disk of $root_part"
+    status_set data failed message "システムのディスクが見つかりません"
+    exit 1
+fi
+disk=/dev/$disk_name
+log "root is $root_part on $disk; creating the data partition"
+
+# the image is smaller than the stick: move the backup GPT header to the real end
+sgdisk -e "$disk"
+# new partition 3 in the remaining space, "Microsoft basic data" so every OS mounts it
+if ! sgdisk -n 3:0:0 -t 3:0700 -c 3:"$LABEL" "$disk"; then
+    status_set data failed message "データ領域を作れませんでした（空き容量がありません）"
+    exit 1
+fi
+partprobe "$disk" 2>/dev/null || partx -u "$disk" 2>/dev/null || true
+udevadm settle --timeout=20
+
+part=""
+for _ in $(seq 1 20); do
+    part=$(lsblk -lnpo NAME,PARTLABEL "$disk" | awk -v l="$LABEL" '$2 == l {print $1}' | head -1)
+    [ -n "$part" ] && [ -b "$part" ] && break
+    sleep 0.5
+done
+if [ -z "$part" ]; then
+    status_set data failed message "データ領域が見つかりません"
+    exit 1
+fi
+
+# The image layout never changes, so after the stick is written again the old data
+# partition is still there at the same place: keep it (models, files, chats).
+if [ "$(blkid -o value -s TYPE "$part" 2>/dev/null)" = "exfat" ] && \
+   [ "$(blkid -o value -s LABEL "$part" 2>/dev/null)" = "$LABEL" ]; then
+    log "found the previous data partition on $part; keeping it"
+    fsck.exfat -y "$part" || true
+    if mount_data "$part"; then
+        status_set data ok
+        exit 0
+    fi
+fi
+mkfs.exfat -L "$LABEL" "$part"
+udevadm settle --timeout=20
+if mount_data "$part"; then
+    mkdir -p "$MNT/models" "$MNT/files" "$MNT/logs" "$MNT/akari"
+    cat > "$MNT/README.txt" <<'EOF'
+Akari のデータ領域です。
+
+  models/  AI モデル（GGUF ファイル）
+  files/   AI が読み書きできるファイル置き場
+  akari/   設定・会話の記録・AI が作ったアプリ
+  logs/    困ったときの記録
+
+この USB を Mac や Windows に挿すと、この中身を見られます。
+EOF
+    status_set data created
+    log "created and mounted $part"
+    exit 0
+fi
+status_set data failed message "データ領域を開けませんでした"
+exit 1

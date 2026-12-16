@@ -1,0 +1,22 @@
+#!/bin/bash
+# Starts akari-core with the CUDA runtime libraries on the library path
+# (they are installed on first boot, under /usr/local/cuda-*).
+libs=/usr/lib/akari
+for d in /usr/local/cuda-*/targets/x86_64-linux/lib /usr/local/cuda/lib64; do
+    [ -d "$d" ] && libs="$libs:$d"
+done
+export LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export AKARI_DATA=${AKARI_DATA:-/data}
+export AKARI_UI=${AKARI_UI:-/usr/share/akari/ui}
+export AKARI_LIB=${AKARI_LIB:-/usr/lib/akari}
+# the screen (for "画面を保存"): the X server started by the akari user's login
+export DISPLAY=${DISPLAY:-:0}
+export XAUTHORITY=${XAUTHORITY:-/home/akari/.Xauthority}
+# after the NVIDIA driver is installed, wait for its device before loading the AI
+if [ -f /var/lib/akari/nvidia-installed ]; then
+    for _ in $(seq 1 60); do
+        [ -e /dev/nvidiactl ] && break
+        sleep 0.5
+    done
+fi
+exec /usr/lib/akari/akari-core

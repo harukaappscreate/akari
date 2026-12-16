@@ -1,0 +1,4 @@
+# The screen may only power off or restart the PC, and start an update of Akari
+# from the repository fixed in /etc/akari/update.conf (the build number is checked
+# by akari-update itself).
+akari ALL=(root) NOPASSWD: /usr/lib/akari/akari-power reboot, /usr/lib/akari/akari-power poweroff, /usr/lib/akari/akari-update apply *

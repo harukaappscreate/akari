@@ -1,0 +1,7 @@
+**
+!os/
+!out/core/
+!out/native/
+!ui/dist/
+!LICENSE
+!THIRD_PARTY_NOTICES.md

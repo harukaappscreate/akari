@@ -1,0 +1,13 @@
+[Unit]
+Description=Akari data partition (create on first boot, mount at /data)
+After=local-fs.target systemd-udev-settle.service
+Before=akari-core.service akari-setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/akari/akari-data
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

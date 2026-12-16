@@ -1,0 +1,345 @@
+#!/bin/bash
+# Akari in-place update: replaces Akari's own files with those of a newer USB image
+# build published on GitHub, without rewriting the USB stick. Models, chats and
+# files on the data partition are not touched.
+#
+#   akari-update check           print the newest build on GitHub as JSON (any user)
+#   akari-update apply <build>   (root, through sudo) start the update in the background
+#   akari-update run <build>     the update itself (started by "apply" through systemd-run)
+#
+# Only the repository fixed in /etc/akari/update.conf is used, the bundle is checked
+# against its published SHA-256, and nothing inside the bundle is executed: it only
+# carries files and a list of Ubuntu packages. Progress goes to /run/akari/update.json.
+set -euo pipefail
+umask 022
+export LC_ALL=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+CONF=/etc/akari/update.conf
+BUILD_FILE=/usr/share/akari/build.json
+STATUS=/run/akari/update.json
+BUNDLE=akari-update.tar.gz
+# Akari's own directories are swapped whole; the rest of the bundle is copied file by file
+DIRS=(usr/lib/akari usr/share/akari)
+STAMP=/var/lib/akari/nvidia-installed
+
+REPO=$({ sed -n 's|^REPO=\([A-Za-z0-9._-]\{1,100\}/[A-Za-z0-9._-]\{1,100\}\)$|\1|p' "$CONF" 2> /dev/null || true; } | tail -1)
+REPO=${REPO:-harukaappscreate/akari}
+
+RUNNING=0
+
+die() {
+    echo "akari-update: $*" >&2
+    if [ "$RUNNING" = 1 ]; then
+        status error "アップデートできませんでした（${STEP:-準備}の途中: $*）。今のまま使えます。"
+    fi
+    exit 1
+}
+
+current_build() {
+    jq -r '.build // 0' "$BUILD_FILE" 2>/dev/null || echo 0
+}
+
+# every image-N release that carries an update bundle, as one JSON array
+releases() {
+    curl -fsSL --max-time 30 --retry 2 \
+        -H 'Accept: application/vnd.github+json' -H 'User-Agent: akari-update' \
+        "https://api.github.com/repos/$REPO/releases?per_page=30" \
+    | jq -c '[ .[]
+        | select((.draft | not) and (.tag_name | test("^image-[0-9]+$")))
+        | { build: (.tag_name | ltrimstr("image-") | tonumber),
+            tag: .tag_name,
+            date: .published_at,
+            bundle: ([.assets[] | select(.name == "akari-update.tar.gz") | {url: .browser_download_url, size: .size}][0]),
+            sha: ([.assets[] | select(.name == "akari-update.tar.gz.sha256") | .browser_download_url][0]) }
+        | select(.bundle != null and .sha != null) ]'
+}
+
+status() { # phase message [progress]
+    mkdir -p "$(dirname "$STATUS")"
+    jq -n --arg phase "$1" --arg message "$2" --argjson progress "${3:-null}" \
+          --argjson build "${TARGET:-null}" --argjson from "$(current_build)" \
+          '{phase: $phase, message: $message, progress: $progress, build: $build, from: $from, time: (now | floor)}' \
+        > "$STATUS.tmp"
+    chmod 0644 "$STATUS.tmp"
+    mv -f "$STATUS.tmp" "$STATUS"
+    echo "[$1] $2${3:+ ($3%)}"
+}
+
+# ---------------------------------------------------------------- check
+cmd_check() {
+    local cur list
+    cur=$(current_build)
+    list=$(releases) || {
+        jq -n --argjson current "$cur" --arg repo "$REPO" \
+            '{current: $current, repo: $repo, error: "GitHub に接続できませんでした。インターネットにつながっているか確かめてください。"}'
+        return 0
+    }
+    jq -n --argjson current "$cur" --arg repo "$REPO" --argjson list "$list" \
+        '($list | max_by(.build)) as $l
+         | {current: $current, repo: $repo,
+            latest: (if $l then {build: $l.build, date: $l.date, size: $l.bundle.size} else null end),
+            available: (($l.build // 0) > $current)}'
+}
+
+# ---------------------------------------------------------------- apply
+cmd_apply() {
+    [ "$(id -u)" = 0 ] || die "root で実行してください"
+    [[ "${1:-}" =~ ^[0-9]{1,9}$ ]] || die "usage: akari-update apply <build>"
+    if systemctl is-active --quiet akari-update.service; then
+        die "アップデートはすでに進んでいます"
+    fi
+    systemctl reset-failed akari-update.service 2> /dev/null || true
+    TARGET=$1 status queued "アップデートを始めます" 0
+    # its own service, so it keeps going whatever happens to akari-core meanwhile
+    exec systemd-run --quiet --unit=akari-update --description="Akari update" \
+        -p StandardOutput=journal -p StandardError=journal \
+        /usr/lib/akari/akari-update run "$1"
+}
+
+# ---------------------------------------------------------------- run
+WORK=""
+SWAPPING=0
+
+cleanup() {
+    [ -n "$WORK" ] && rm -rf "$WORK"
+    rm -f /etc/apt/apt.conf.d/99akari-update
+}
+
+# put the previous directories back if the swap did not finish
+rollback() {
+    local d
+    for d in "${DIRS[@]}"; do
+        if [ -d "/$d.old" ]; then
+            rm -rf "/$d.failed"
+            [ -e "/$d" ] && mv -T "/$d" "/$d.failed"
+            mv -T "/$d.old" "/$d"
+            rm -rf "/$d.failed"
+        fi
+        rm -rf "/$d.new"
+    done
+}
+
+on_error() {
+    local line=$1
+    trap - ERR
+    echo "failed at line $line" >&2
+    if [ "$SWAPPING" = 1 ]; then
+        rollback || true
+    fi
+    status error "アップデートできませんでした（${STEP:-準備}の途中）。今のまま使えます。もう一度試すか、記録を確かめてください。"
+    cleanup
+    exit 1
+}
+
+# /<dst>.new := tree of <src>, reusing (hard-linking) files that did not change, so a
+# slow USB stick only gets the bytes that are really new
+stage_tree() {
+    local src=$1 cur=$2 new=$3 p
+    rm -rf "$new"
+    if [ -d "$cur" ]; then
+        cp -al "$cur" "$new"
+    else
+        mkdir -p "$new"
+    fi
+    # remove what the new version no longer has
+    while IFS= read -r -d '' p; do
+        if [ ! -e "$src/$p" ] && [ ! -L "$src/$p" ]; then
+            rm -rf "${new:?}/$p"
+        fi
+    done < <(find "$new" -depth -mindepth 1 -printf '%P\0')
+    # add or replace what changed (never write into a linked file: unlink first)
+    while IFS= read -r -d '' p; do
+        if [ -d "$src/$p" ] && [ ! -L "$src/$p" ]; then
+            if [ ! -d "$new/$p" ] || [ -L "$new/$p" ]; then
+                rm -rf "${new:?}/$p"
+                mkdir "$new/$p"
+            fi
+            chmod --reference="$src/$p" "$new/$p"
+            chown --reference="$src/$p" "$new/$p"
+        elif ! same_file "$src/$p" "$new/$p"; then
+            rm -rf "${new:?}/$p"
+            cp -a "$src/$p" "$new/$p"
+        fi
+    done < <(find "$src" -mindepth 1 -printf '%P\0')
+}
+
+same_file() {
+    local a=$1 b=$2
+    if [ -L "$a" ] || [ -L "$b" ]; then
+        [ -L "$a" ] && [ -L "$b" ] && [ "$(readlink "$a")" = "$(readlink "$b")" ]
+        return
+    fi
+    [ -f "$b" ] || return 1
+    [ "$(stat -c '%a %u %g %s' "$a")" = "$(stat -c '%a %u %g %s' "$b")" ] || return 1
+    cmp -s "$a" "$b"
+}
+
+cmd_run() {
+    [ "$(id -u)" = 0 ] || die "root で実行してください"
+    [[ "${1:-}" =~ ^[0-9]{1,9}$ ]] || die "usage: akari-update run <build>"
+    TARGET=$1
+    RUNNING=1
+    mkdir -p /run/akari
+    exec 9> /run/akari/update.lock
+    flock -n 9 || die "アップデートはすでに進んでいます"
+    trap 'on_error $LINENO' ERR
+    trap cleanup EXIT
+
+    local d
+    # leftovers of an update that was cut off (power loss)
+    for d in "${DIRS[@]}"; do
+        if [ ! -e "/$d" ] && [ -d "/$d.old" ]; then mv -T "/$d.old" "/$d"; fi
+        rm -rf "/$d.old" "/$d.new" "/$d.failed"
+    done
+
+    STEP="確認"
+    status checking "GitHub で新しい版を確かめています" 0
+    local cur rel url size shaurl
+    cur=$(current_build)
+    [ "$TARGET" -gt "$cur" ] || { status error "今の版（#$cur）より新しい版ではありません。"; exit 1; }
+    rel=$(releases | jq -c --argjson b "$TARGET" '.[] | select(.build == $b)')
+    [ -n "$rel" ] || { status error "#$TARGET の版が GitHub に見つかりません（古い版は消えていきます）。もう一度確かめてください。"; exit 1; }
+    url=$(jq -r '.bundle.url' <<< "$rel")
+    size=$(jq -r '.bundle.size' <<< "$rel")
+    shaurl=$(jq -r '.sha' <<< "$rel")
+    case "$url$shaurl" in
+        *[!A-Za-z0-9:/._%~+-]*) die "unexpected URL" ;;
+    esac
+
+    # working space: memory (/run) when there is room, otherwise the root partition
+    WORK=/run/akari/update-work
+    if [ "$(df --output=avail -B1 /run | tail -1 | tr -d ' ')" -lt $((size * 4 + 268435456)) ]; then
+        WORK=/var/tmp/akari-update-work
+    fi
+    rm -rf "$WORK"
+    mkdir -p "$WORK/x"
+
+    STEP="ダウンロード"
+    status downloading "ダウンロードしています" 0
+    curl -fsSL --max-time 30 --retry 3 -H 'User-Agent: akari-update' -o "$WORK/bundle.sha256" "$shaurl"
+    curl -fsSL --connect-timeout 30 --retry 5 --retry-all-errors --speed-limit 1024 --speed-time 60 \
+        -H 'User-Agent: akari-update' -o "$WORK/$BUNDLE" "$url" &
+    local pid=$! got
+    while kill -0 "$pid" 2> /dev/null; do
+        got=$(stat -c %s "$WORK/$BUNDLE" 2> /dev/null || echo 0)
+        status downloading "ダウンロードしています" $((size > 0 ? got * 100 / size : 0))
+        sleep 1
+    done
+    wait "$pid"
+
+    STEP="確認"
+    status verifying "ダウンロードしたファイルを確かめています" 100
+    local want have
+    want=$(awk '{print $1; exit}' "$WORK/bundle.sha256")
+    have=$(sha256sum "$WORK/$BUNDLE" | awk '{print $1}')
+    [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "sha256 file"
+    if [ "$want" != "$have" ]; then
+        status error "ダウンロードしたファイルが壊れています（SHA-256 が一致しません）。もう一度試してください。"
+        exit 1
+    fi
+    # only the places an update may touch
+    tar -tzf "$WORK/$BUNDLE" > "$WORK/list"
+    local odd
+    odd=$(grep -cvE '^(manifest\.json|root/?|root/(usr|usr/lib|usr/share|usr/share/doc|home|boot|boot/efi|etc)/?|root/(usr/lib/akari|usr/share/akari|usr/share/doc/akari|etc|home/akari|boot/grub)(/.*)?)$' "$WORK/list" || true)
+    [ "$odd" = 0 ] || die "unexpected file in the bundle"
+    tar -xzf "$WORK/$BUNDLE" -C "$WORK/x" --numeric-owner
+    rm -f "$WORK/$BUNDLE"
+    local M=$WORK/x/manifest.json R=$WORK/x/root
+    jq -e --argjson b "$TARGET" '.format == 1 and .build == $b' "$M" > /dev/null || die "manifest does not match"
+    for d in "${DIRS[@]}"; do
+        [ -d "$R/$d" ] || die "bundle has no /$d"
+    done
+    [ -x "$R/usr/lib/akari/akari-core" ] || die "bundle has no akari-core"
+
+    # Ubuntu packages the new version needs and this one does not have yet
+    STEP="部品の追加"
+    local need=() p
+    while IFS= read -r p; do
+        [[ "$p" =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || continue
+        dpkg-query -W -f='${Status}\n' "$p" 2> /dev/null | grep -q '^install ok installed$' || need+=("$p")
+    done < <(jq -r '.packages[]?' "$M"; if [ -f "$STAMP" ]; then jq -r '.cuda_packages[]?' "$M"; fi)
+    if [ ${#need[@]} -gt 0 ]; then
+        status packages "追加の部品を入れています（${need[*]}）" 100
+        # downloads in memory, no fsync per file: the USB stick is slow
+        mkdir -p /run/akari/apt-archives/partial
+        printf 'Dir::Cache::Archives "/run/akari/apt-archives";\nDPkg::Options { "--force-unsafe-io"; };\n' \
+            > /etc/apt/apt.conf.d/99akari-update
+        apt-get update -q
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${need[@]}"
+        apt-get clean
+        rm -f /etc/apt/apt.conf.d/99akari-update
+        rm -rf /run/akari/apt-archives
+    fi
+
+    # new copies next to the current ones, then two quick renames each
+    STEP="書き込み"
+    status installing "新しい灯を USB に書き込んでいます" 100
+    for d in "${DIRS[@]}"; do
+        stage_tree "$R/$d" "/$d" "/$d.new"
+    done
+    sync -f /usr/lib/akari.new
+    SWAPPING=1
+    for d in "${DIRS[@]}"; do
+        mv -T "/$d" "/$d.old"
+        mv -T "/$d.new" "/$d"
+    done
+    SWAPPING=0
+
+    # the rest (settings files of the system) one file at a time
+    local changed=() f initramfs=0
+    while IFS= read -r -d '' f; do
+        case "$f" in
+            usr/lib/akari/* | usr/share/akari/*) continue ;;
+        esac
+        if [ -d "$R/$f" ] && [ ! -L "$R/$f" ]; then
+            [ -d "/$f" ] || { mkdir -p "/$f"; chmod --reference="$R/$f" "/$f"; chown --reference="$R/$f" "/$f"; }
+            continue
+        fi
+        same_file "$R/$f" "/$f" && continue
+        if [[ "$f" == etc/sudoers.d/* ]]; then
+            visudo -cqf "$R/$f" || die "sudoers file does not check: $f"
+            chmod 0440 "$R/$f"
+            chown 0:0 "$R/$f"
+        fi
+        mkdir -p "$(dirname "/$f")"
+        cp -a --remove-destination "$R/$f" "/$f"
+        changed+=("$f")
+        if [[ "$f" == etc/modprobe.d/* ]]; then initramfs=1; fi
+    done < <(find "$R" -mindepth 1 -printf '%P\0')
+    echo "changed: ${changed[*]:-(none)}"
+
+    systemctl daemon-reload
+    local u
+    while IFS= read -r u; do
+        if [[ "$u" =~ ^akari-[a-z0-9-]+\.(service|timer)$ ]]; then
+            systemctl enable "$u" 2> /dev/null || true
+        fi
+    done < <(jq -r '.units[]?' "$M")
+    if [ "$initramfs" = 1 ]; then
+        status installing "起動の準備をしています" 100
+        update-initramfs -u -k all
+    fi
+
+    for d in "${DIRS[@]}"; do
+        rm -rf "/$d.old"
+    done
+    status installing "USB への書き込みを仕上げています" 100
+    sync
+
+    STEP="再起動"
+    status "done" "アップデートしました（#$cur → #$TARGET）。再起動します。" 100
+    trap - ERR
+    cleanup
+    sleep 4
+    exec /usr/lib/akari/akari-power reboot
+}
+
+case "${1:-}" in
+    check) cmd_check ;;
+    apply) cmd_apply "${2:-}" ;;
+    run) cmd_run "${2:-}" ;;
+    *)
+        echo "usage: akari-update check | apply <build>" >&2
+        exit 2
+        ;;
+esac

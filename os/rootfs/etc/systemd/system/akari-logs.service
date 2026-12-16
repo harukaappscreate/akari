@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy Akari troubleshooting logs to the USB data partition
+After=akari-data.service
+Requires=akari-data.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/akari/akari-logs
+Nice=10

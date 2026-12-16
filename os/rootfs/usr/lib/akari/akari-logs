@@ -1,0 +1,40 @@
+#!/bin/bash
+# Copies what is needed for troubleshooting onto the data partition, so the USB
+# stick can be read on a Mac: the system journal of this boot, the X server log,
+# GPU state and the setup status.
+set -u
+mountpoint -q /data || exit 0
+dir=/data/logs
+mkdir -p "$dir"
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-8)
+stamp=$(date +%Y%m%d-%H%M)
+out="$dir/boot-${stamp%??}-$boot.txt"
+# one file per boot (the name keeps the boot's start hour)
+existing=$(ls "$dir"/boot-*-"$boot".txt 2>/dev/null | head -1)
+[ -n "$existing" ] && out=$existing
+tmp=$(mktemp)
+{
+    echo "=== Akari $(cat /usr/share/akari/ui/version.txt 2>/dev/null) boot $boot  $(date)"
+    echo "=== kernel: $(uname -a)"
+    echo "=== secure boot: $(mokutil --sb-state 2>&1)"
+    echo "=== setup.json"; cat /run/akari/setup.json 2>/dev/null; echo
+    echo "=== build.json"; cat /usr/share/akari/build.json 2>/dev/null; echo
+    if [ -f /run/akari/update.json ]; then echo "=== update.json"; cat /run/akari/update.json; echo; fi
+    # only when the driver is already loaded: nvidia-smi would otherwise load it
+    # mid-session and take the screen away from the running X server
+    echo "=== nvidia-smi"
+    if [ -e /proc/driver/nvidia/version ]; then nvidia-smi 2>&1; else echo "(driver not loaded)"; fi
+    echo "=== /proc/driver/nvidia/version"; cat /proc/driver/nvidia/version 2>&1
+    echo "=== lspci -nnk (display, network)"; lspci -nnk 2>/dev/null | grep -A3 -Ei 'vga|3d|display|ethernet|network'
+    echo "=== lsblk"; lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS
+    echo "=== ip addr"; ip -br addr
+    echo "=== free"; free -h
+    echo "=== journal (this boot)"; journalctl -b --no-pager -o short-monotonic 2>&1 | tail -n 4000
+    echo "=== Xorg log"; cat /home/akari/.local/share/xorg/Xorg.0.log 2>/dev/null | tail -n 400
+    echo "=== session log"; tail -n 300 /home/akari/.local/share/akari-session.log 2>/dev/null
+} > "$tmp" 2>&1
+cp "$tmp" "$out.tmp~" && mv -f "$out.tmp~" "$out"
+rm -f "$tmp"
+# keep the newest 20 boot logs
+ls -1t "$dir"/boot-*.txt 2>/dev/null | tail -n +21 | xargs -r rm -f
+sync -f "$dir" 2>/dev/null || true

@@ -1,0 +1,14 @@
+[package]
+name = "akari-store"
+description = "Data area on the USB: settings, conversations and AI-made apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true

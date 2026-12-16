@@ -1,0 +1,19 @@
+# build outputs
+target/
+build/
+out/
+ext/
+ui/node_modules/
+ui/dist/
+
+# models and data never go into the repository
+*.gguf
+*.gguf.part
+*.img
+*.img.xz
+
+# macOS
+.DS_Store
+._*
+
+*.log

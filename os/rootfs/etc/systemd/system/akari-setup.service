@@ -1,0 +1,14 @@
+[Unit]
+Description=Akari first-boot setup (NVIDIA driver and CUDA runtime from Ubuntu's archive)
+After=akari-data.service systemd-networkd.service systemd-resolved.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/akari/akari-setup
+Restart=on-failure
+RestartSec=30
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/akari-native",
+    "crates/akari-store",
+    "crates/akari-system",
+    "crates/akari-models",
+    "crates/akari-tools",
+    "crates/akari-agent",
+    "crates/akari-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1", features = ["v4"] }
+libloading = "0.8"
+libc = "0.2"
+minijinja = { version = "2", features = ["json", "builtins", "macros", "multi_template", "loop_controls", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "set-header"] }
+
+akari-native = { path = "crates/akari-native" }
+akari-store = { path = "crates/akari-store" }
+akari-system = { path = "crates/akari-system" }
+akari-models = { path = "crates/akari-models" }
+akari-tools = { path = "crates/akari-tools" }
+akari-agent = { path = "crates/akari-agent" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

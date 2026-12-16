@@ -1,0 +1,165 @@
+#!/bin/bash
+# First-boot setup (runs as root, in the background while the screen shows progress).
+#
+#   1. find out whether there is an NVIDIA GPU
+#   2. wait for the network (LAN)
+#   3. install the NVIDIA driver from Ubuntu's archive with `ubuntu-drivers`
+#      (Canonical-signed kernel modules, so Secure Boot can stay on)
+#   4. install the CUDA runtime libraries the AI engine was built against
+#   5. ask for a reboot
+#
+# Progress goes to /run/akari/setup.json (see status.sh); a full log goes to
+# /data/logs/setup-*.log so it can be read from a Mac.
+set -u
+. /usr/lib/akari/status.sh
+
+STAMP=/var/lib/akari/nvidia-installed
+RUNTIME_PKGS=$(tr '\n' ' ' < /usr/lib/akari/cuda-runtime-packages 2>/dev/null || true)
+mkdir -p /var/lib/akari
+if mountpoint -q /data; then
+    mkdir -p /data/logs
+    LOG=/data/logs/setup-$(date +%Y%m%d-%H%M%S).log
+else
+    LOG=/var/log/akari-setup.log
+fi
+exec > >(tee -a "$LOG") 2>&1
+
+tail_to_status() {
+    # keep the last lines of the log on screen while a long command runs
+    local pid=$1
+    while kill -0 "$pid" 2>/dev/null; do
+        status_set log_tail "$(tail -n 6 "$LOG" | cut -c1-160)"
+        sleep 2
+    done
+    wait "$pid"
+}
+
+has_nvidia() {
+    for d in /sys/bus/pci/devices/*; do
+        [ "$(cat "$d/vendor" 2>/dev/null)" = "0x10de" ] || continue
+        case "$(cat "$d/class" 2>/dev/null)" in 0x03*) return 0 ;; esac
+    done
+    return 1
+}
+
+runtime_installed() {
+    [ -z "$RUNTIME_PKGS" ] && return 0
+    for p in $RUNTIME_PKGS; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || return 1
+    done
+    return 0
+}
+
+wait_network() {
+    status_set phase network network waiting
+    for _ in $(seq 1 90); do
+        if curl -fsS --max-time 6 -o /dev/null http://archive.ubuntu.com/ubuntu/dists/resolute/Release; then
+            status_set network ok
+            return 0
+        fi
+        sleep 2
+    done
+    status_set network failed phase error message "インターネットにつながりません。LAN ケーブルを確認して、再起動してください。"
+    return 1
+}
+
+apt_install() {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" &
+    tail_to_status $!
+}
+
+# USB flash drives are slow at small writes: keep apt's downloads in RAM and let
+# dpkg skip its per-file fsync (one sync at the end instead). Removed again on exit.
+APT_TMP_CONF=/etc/apt/apt.conf.d/99akari-setup
+mkdir -p /run/akari/apt-archives/partial
+cat > "$APT_TMP_CONF" <<'EOF2'
+Dir::Cache::Archives "/run/akari/apt-archives";
+DPkg::Options { "--force-unsafe-io"; };
+EOF2
+trap 'rm -f "$APT_TMP_CONF"; sync' EXIT
+
+echo "== Akari setup $(date)"
+status_init
+status_set phase starting
+
+if ! has_nvidia; then
+    echo "no NVIDIA GPU found: the AI will run on the CPU"
+    status_set driver not_needed phase skipped
+    exit 0
+fi
+
+if [ -f "$STAMP" ]; then
+    if [ -e /proc/driver/nvidia/version ]; then
+        echo "driver loaded: $(head -1 /proc/driver/nvidia/version)"
+        if runtime_installed; then
+            status_set driver present phase "done"
+            exit 0
+        fi
+        wait_network || exit 1
+        status_set phase driver driver installing
+        apt-get update || true
+        apt_install $RUNTIME_PKGS || { status_set driver failed phase error message "CUDA ランタイムを入れられませんでした"; exit 1; }
+        status_set driver present phase "done"
+        exit 0
+    fi
+    # installed but not loaded
+    if [ "$(mokutil --sb-state 2>/dev/null | grep -c enabled)" -gt 0 ] && ! modinfo nvidia 2>/dev/null | grep -q '^sig_id'; then
+        status_set driver failed phase error message "Secure Boot が有効なため、署名のない NVIDIA ドライバが読み込めません。BIOS で Secure Boot をオフにして再起動してください。"
+        exit 0
+    fi
+    if [ "$(cat "$STAMP")" != "$(cat /proc/sys/kernel/random/boot_id)" ]; then
+        # we already rebooted once since installing: something else is wrong
+        echo "driver installed but not loaded after a reboot"
+        modprobe nvidia 2>&1 || true
+        dmesg | grep -iE 'nvidia|nvrm' | tail -n 30
+        status_set driver failed phase error message "NVIDIA ドライバを読み込めませんでした。USB の logs フォルダの記録を見せてください。"
+        exit 0
+    fi
+    status_set driver installed phase reboot message "再起動すると GPU が使えるようになります。"
+    exit 0
+fi
+
+wait_network || exit 1
+
+status_set phase driver driver installing message "NVIDIA ドライバを入れています"
+echo "== apt-get update"
+apt-get update &
+tail_to_status $! || true
+
+echo "== ubuntu-drivers list"
+ubuntu-drivers list 2>&1 || true
+echo "== ubuntu-drivers install"
+ubuntu-drivers install &
+if ! tail_to_status $!; then
+    echo "ubuntu-drivers failed; trying the open kernel module driver directly"
+    drv=$(apt-cache pkgnames nvidia-driver- | grep -E '^nvidia-driver-[0-9]+-open$' | sort -V | tail -1)
+    if [ -z "$drv" ] || ! apt_install "$drv"; then
+        status_set driver failed phase error message "NVIDIA ドライバを入れられませんでした。"
+        exit 1
+    fi
+fi
+
+if [ -n "$RUNTIME_PKGS" ]; then
+    echo "== CUDA runtime: $RUNTIME_PKGS"
+    if ! apt_install $RUNTIME_PKGS; then
+        status_set driver failed phase error message "CUDA ランタイムを入れられませんでした。"
+        exit 1
+    fi
+fi
+
+# is there a module for the kernel that will boot next?
+if ! find /lib/modules -name 'nvidia.ko*' | grep -q .; then
+    status_set driver failed phase error message "NVIDIA のカーネルモジュールが見つかりません。"
+    exit 1
+fi
+echo "== installed modules:"
+find /lib/modules -name 'nvidia*.ko*' | head -20
+mokutil --sb-state 2>&1 || true
+
+apt-get clean
+cat /proc/sys/kernel/random/boot_id > "$STAMP"
+sync
+status_set driver installed phase reboot log_tail "" message "再起動すると GPU が使えるようになります。"
+echo "== done $(date)"
+exit 0

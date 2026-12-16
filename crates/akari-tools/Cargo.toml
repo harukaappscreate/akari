@@ -1,0 +1,16 @@
+[package]
+name = "akari-tools"
+description = "Tools the AI can call: files, apps, scene, system info, web (opt-in)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+akari-store.workspace = true
